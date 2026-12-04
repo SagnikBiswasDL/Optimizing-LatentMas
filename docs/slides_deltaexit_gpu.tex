@@ -1,0 +1,71 @@
+\documentclass{beamer}
+\usetheme{Madrid}
+\usepackage{graphicx}
+\graphicspath{{figs/}}
+
+\title[Early exit for looped transformers]{Early Exit for Looped Transformers}
+\subtitle{Stop computing a token once its KV cache entry stops changing}
+\author{Sagnik Biswas}
+\date{December 4, 2026}
+
+\begin{document}
+
+\begin{frame}
+    \titlepage
+    \vspace{-0.8cm}
+    \begin{center}\small Ouro-1.4B $\cdot$ LoopSpec serving engine $\cdot$ one RTX PRO 6000\end{center}
+\end{frame}
+
+% ---------------------------------------------------------------
+\begin{frame}{The idea}
+    \begin{center}
+        \includegraphics[width=\linewidth]{deltaexit_concept.png}
+    \end{center}
+    \vspace{-0.2cm}
+    \begin{itemize}
+        \item A looped transformer runs every token through the same layers 4 times.
+        \item Many tokens settle early. Once a token's keys and values change by less than 10\% between loops, we stop and \textbf{reuse its KV entry} for the remaining loops.
+        \item No training. Mean depth drops from 4 to 3.4 loops.
+    \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------
+\begin{frame}{How it was tested}
+    \begin{itemize}
+        \item \textbf{Built into LoopSpec}, the open-source engine that already speeds up looped models by guessing the next token after loop 1 (speculative decoding across loops).
+        \item \textbf{200 held-out math questions}, greedy decoding, up to 2{,}048 new tokens.
+        \item \textbf{Baseline:} LoopSpec running all 4 loops for every token. It is already about 2.5$\times$ faster than plain decoding.
+    \end{itemize}
+    \vspace{0.2cm}
+    \begin{block}{Sanity check}
+        With early exit switched off, our scheduler produces the same tokens as LoopSpec at the same speed.
+    \end{block}
+\end{frame}
+
+% ---------------------------------------------------------------
+\begin{frame}{Result: faster at the same accuracy}
+    \begin{center}
+        \includegraphics[width=\linewidth]{deltaexit_results.png}
+    \end{center}
+    \vspace{-0.2cm}
+    \begin{itemize}
+        \item Early exit decodes \textbf{6\% faster} than LoopSpec.
+        \item Adding \textbf{top-1 pruning} makes it \textbf{14\% faster}: the engine guesses the next token early, and we drop the guess as soon as the model's top prediction changes.
+        \item Accuracy is unchanged: 133 vs 130 correct of 200, within noise.
+    \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------
+\begin{frame}{Takeaways}
+    \begin{itemize}
+        \item \textbf{Early exit works on the real engine:} 6\% faster decoding than LoopSpec, at the same accuracy, with no training.
+        \item \textbf{Tokens run 3.4 loops on average} instead of 4.
+        \item \textbf{Dropping wrong guesses early} (top-1 pruning) raises the speedup to 14\%.
+    \end{itemize}
+    \vspace{0.2cm}
+    \begin{block}{Next}
+        Loosen the exit threshold so more tokens stop after 2 loops, and test on harder tasks and a larger model.
+    \end{block}
+\end{frame}
+
+\end{document}

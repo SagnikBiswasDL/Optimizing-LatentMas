@@ -1,0 +1,137 @@
+diff --git a/sglang_recurrent/server/loopspec_runner.py b/sglang_recurrent/server/loopspec_runner.py
+index 648de62..8b9a737 100644
+--- a/sglang_recurrent/server/loopspec_runner.py
++++ b/sglang_recurrent/server/loopspec_runner.py
+@@ -7,6 +7,7 @@ loop, request handling, and tokenizer special-token alignment afterward.
+ 
+ import copy
+ import json
++import os
+ from functools import partial
+ from types import MethodType
+ from typing import Any
+@@ -46,6 +47,10 @@ def _graph_configuration(
+ 
+     # Each pre/recurrent/post role can see a different number of active rows.
+     role_batch_sizes = schedule.role_batch_sizes()
++    if os.environ.get("DELTAEXIT_CONTROL"):
++        # DeltaExit reads every live lane after every loop (a lane can halt at
++        # any loop), so the post graphs must cover every recurrent width.
++        role_batch_sizes["post"] = list(role_batch_sizes["recurrent"])
+     # SGLang first allocates shared graph buffers for the union of all sizes;
+     # RecurrentCudaGraphRunner then captures only the sizes each role needs.
+     graph_batch_sizes = {size for sizes in role_batch_sizes.values() for size in sizes}
+diff --git a/sglang_recurrent/server/loopspec_scheduler.py b/sglang_recurrent/server/loopspec_scheduler.py
+index 25671dd..a64c333 100644
+--- a/sglang_recurrent/server/loopspec_scheduler.py
++++ b/sglang_recurrent/server/loopspec_scheduler.py
+@@ -4,7 +4,9 @@ This module owns its request loop rather than subclassing SGLang's Scheduler.
+ External requests run one at a time; parallel LoopSpec lanes belong to one request.
+ """
+ 
++import json
+ import logging
++import os
+ import signal
+ from array import array
+ from collections.abc import Sequence
+@@ -39,6 +41,7 @@ from ..integrations.sglang import (
+     register_recurrent_models,
+     use_recurrent_tokenizer_special_tokens,
+ )
++from ..loopspec.deltaexit import arm_config, generate_deltaexit
+ from ..loopspec.executor import generate_loopspec
+ from .metrics import log_decode_metrics
+ 
+@@ -46,6 +49,20 @@ from .metrics import log_decode_metrics
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _deltaexit_control() -> dict[str, Any]:
++    """Read the experiment control file named by DELTAEXIT_CONTROL, if any.
++
++    The file is re-read for every request so one server process (one set of
++    weights and CUDA graphs) can serve every arm of a paired comparison.
++    Without the variable, or with arm "loopspec", requests take LoopSpec's path.
++    """
++    path = os.environ.get("DELTAEXIT_CONTROL")
++    if not path or not os.path.exists(path):
++        return {}
++    with open(path) as handle:
++        return json.load(handle)
++
++
+ def _unsupported_options(request: TokenizedGenerateReqInput) -> list[str]:
+     """List unsupported request features; an empty list means none were found.
+ 
+@@ -345,14 +362,35 @@ def _run_request(
+             _send_output(send_to_detokenizer, req)
+         return req.finished()
+ 
+-    output_ids, stats = generate_loopspec(
+-        runner,
+-        req.origin_input_ids,
+-        params.max_new_tokens,
+-        sampling=sampling,
+-        generator=generator,
+-        should_stop=should_stop,
+-    )
++    control = _deltaexit_control()
++    arm = control.get("arm", "loopspec")
++    if arm == "loopspec" or sampling is not None:
++        arm = "loopspec"
++        output_ids, stats = generate_loopspec(
++            runner,
++            req.origin_input_ids,
++            params.max_new_tokens,
++            sampling=sampling,
++            generator=generator,
++            should_stop=should_stop,
++        )
++    else:
++        output_ids, stats = generate_deltaexit(
++            runner,
++            req.origin_input_ids,
++            params.max_new_tokens,
++            arm_config(
++                arm,
++                epsilon=float(control.get("epsilon", 0.0)),
++                tau=float(control.get("tau", "inf")),
++                depth=runner.recurrent_stages,
++                random_halt=float(control.get("random_halt", 0.0)),
++            ),
++            should_stop=should_stop,
++            stop_ids=sorted(runner.model_config.hf_eos_token_id or ()),
++            keep_lanes=bool(control.get("lanes", False)),
++            check=bool(control.get("check", False)),
++        )
+     # The callback and executor must agree on the entire committed sequence.
+     if list(req.output_ids) != list(output_ids):
+         raise RuntimeError("LoopSpec request state diverged from pipeline output")
+@@ -367,6 +405,26 @@ def _run_request(
+ 
+     output_token_count = len(req.output_ids)
+     decode_started_at = stats.pop("decode_started_at", None)
++    stats_path = os.environ.get("DELTAEXIT_STATS")
++    if stats_path:
++        # One line per experiment request, in arrival order (requests run one at a time).
++        record = {
++            "arm": arm,
++            "tag": control.get("tag"),
++            "prompt_tokens": len(req.origin_input_ids),
++            "output_tokens": output_token_count,
++            "decode_tokens": max(output_token_count - 1, 0),
++            "decode_seconds": (
++                None if decode_started_at is None else decode_finished_at - decode_started_at
++            ),
++            "stats": stats,
++        }
++        with open(stats_path, "a") as handle:
++            handle.write(json.dumps(record) + "\n")
++    if arm != "loopspec":
++        seconds = 0.0 if decode_started_at is None else decode_finished_at - decode_started_at
++        log_decode_metrics(logger, max(output_token_count - 1, 0), seconds)
++        return
+     # Retain LoopSpec statistics even without a decode interval.
+     if decode_started_at is None or output_token_count <= 1:
+         log_decode_metrics(logger, 0, 0.0, stats)

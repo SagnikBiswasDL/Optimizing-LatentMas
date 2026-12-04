@@ -1,5 +1,7 @@
 # Next agent: decide what to do
 
+Update 2026-12-04: the DeltaExit design was ported into the LoopSpec engine and run on a GPU. Results: `docs/looped_serving/DELTAEXIT_PIPELINE.md` (sections "GPU stage"). What to do next, with prior art and gates: `docs/looped_serving/PAPER_STRATEGY.md`. Read that file before anything below.
+
 Semantic loop routing on the saved pilot is a separate offline experiment. Protocol and result: `docs/looped_serving/SEMANTIC_ROUTING.md`. Artifacts: `artifacts/looped_serving/semantic_router/pilot_v1/`. It does not change the deadline-study decision in this file, and it does not open the confirmation reserve.
 
 

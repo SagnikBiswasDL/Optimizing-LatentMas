@@ -1,0 +1,66 @@
+{
+  "runs": [
+    {
+      "started": "2026-11-30T12:33:50-0800",
+      "arms": [
+        "B1",
+        "B5",
+        "B9",
+        "B11",
+        "readout",
+        "B4",
+        "B10",
+        "delta_readout"
+      ],
+      "model": "ByteDance/Ouro-1.4B",
+      "revision": "574fa66cb8bf5abdc979642d01cf2b79b16bfab1",
+      "dtype": "float32",
+      "device": "cpu",
+      "torch": "2.8.0",
+      "machine": "macOS-26.5.1-arm64-arm-64bit",
+      "split": "validation",
+      "per_level": 4,
+      "tokens": 160,
+      "epsilon": 0.1,
+      "tau": 0.93989,
+      "depth": 4,
+      "draft_depth": 1,
+      "batched": false,
+      "prompt": "looped.prompts.solver, non-thinking chat template",
+      "shard": "1/3",
+      "shared_weights": true,
+      "threads": 4,
+      "split_question_ids": [
+        "q_afb04ac542893e924285",
+        "q_22acc130a12ff0f40241",
+        "q_ae1e841e764d64cd3e3b",
+        "q_8310830d66a8d38862f5",
+        "q_2a36e5992cf7528c8246",
+        "q_4e03b0c4d95016668c87",
+        "q_2a3c0f110973e18766f2",
+        "q_e4643de8252678132e59",
+        "q_c59d6e156c056d0eb7ee",
+        "q_555efb5394ac468c9725",
+        "q_a0847eeca49bc267c0f4",
+        "q_b463102a2654b350e70f",
+        "q_888d5a1d26116ad95403",
+        "q_7e9790b4faec0696cfd4",
+        "q_dac9b40673b960073a05",
+        "q_4cf6f9ec8866de00c879",
+        "q_b382c662a21573f8fd22",
+        "q_d65a3e3d18bd3c783aec",
+        "q_c6e724997e27c5d279b1",
+        "q_1fe220ed9c57a035e406"
+      ],
+      "question_ids": [
+        "q_22acc130a12ff0f40241",
+        "q_2a36e5992cf7528c8246",
+        "q_e4643de8252678132e59",
+        "q_a0847eeca49bc267c0f4",
+        "q_7e9790b4faec0696cfd4",
+        "q_b382c662a21573f8fd22",
+        "q_1fe220ed9c57a035e406"
+      ]
+    }
+  ]
+}
