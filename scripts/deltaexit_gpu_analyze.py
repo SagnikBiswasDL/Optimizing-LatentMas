@@ -204,6 +204,10 @@ def g3(args):
             "mean_halt_depth": (sum(k * v for k, v in halts.items()) / sum(halts.values())) if halts else None,
             "seconds_per_question": sum(rows[q]["decode_seconds"] for q in qids) / len(qids),
         }
+        for key in ("prunes", "prune_right", "prune_wrong", "restarts", "drafts", "draft_accepted", "redrafts",
+                    "redraft_accepted"):
+            if any(key in rows[q]["stats"] for q in qids):
+                out["arms"][label][key] = sum(rows[q]["stats"].get(key, 0) for q in qids)
 
     def diff(a, b):
         fn = lambda ids: sum(grade[(a, q)] - grade[(b, q)] for q in ids) / len(ids)
@@ -226,19 +230,24 @@ def g3(args):
     out["accuracy_differences"] = {}
     out["speed_ratios"] = {}
     for a, b in (("B9", "loopspec"), ("B9", "random"), ("random", "loopspec"), ("readout", "B9"),
-                 ("readout", "loopspec"), ("fixed3", "loopspec"), ("fixed2", "loopspec"), ("B9", "fixed3")):
+                 ("readout", "loopspec"), ("fixed3", "loopspec"), ("fixed2", "loopspec"), ("B9", "fixed3"),
+                 ("B11", "loopspec"), ("B11", "B9"), ("delta_noexit", "loopspec"), ("B11", "delta_noexit")):
         if a in groups and b in groups:
             out["accuracy_differences"][f"{a}-{b}"] = diff(a, b)
             out["speed_ratios"][f"{a}/{b}"] = speed(a, b)
+    out["identical_tokens"] = {
+        f"{a}=={b}": sum(groups[a][q]["output_ids"] == groups[b][q]["output_ids"] for q in qids)
+        for a, b in (("delta_noexit", "loopspec"), ("B11", "B9")) if a in groups and b in groups
+    }
     levels = sorted({groups[next(iter(groups))][q].get("level") for q in qids})
     out["accuracy_by_level"] = {
         label: {str(lv): sum(grade[(label, q)] for q in qids if rows[q].get("level") == lv) for lv in levels}
         for label, rows in groups.items()
     }
     os.makedirs(args.out, exist_ok=True)
-    with open(os.path.join(args.out, "g3.json"), "w") as f:
+    with open(os.path.join(args.out, args.name + ".json"), "w") as f:
         json.dump(out, f, indent=2)
-    with open(os.path.join(args.out, "g3_grades.jsonl"), "w") as f:
+    with open(os.path.join(args.out, args.name + "_grades.jsonl"), "w") as f:
         for (label, q), ok in sorted(grade.items()):
             f.write(json.dumps({"arm": label, "question_id": q, "correct": ok}) + "\n")
     lines = ["| Arm | Correct of %d | Accuracy | Tokens/s | Mean halt depth | Mean new tokens | Hit token limit |" % len(qids),
@@ -248,10 +257,10 @@ def g3(args):
             label, e["correct"], e["accuracy"], *e["accuracy_ci"], e["tok_s"],
             "%.3f" % e["mean_halt_depth"] if e["mean_halt_depth"] else "", e["mean_new_tokens"], e["hit_token_limit"],
         ))
-    with open(os.path.join(args.out, "g3.md"), "w") as f:
+    with open(os.path.join(args.out, args.name + ".md"), "w") as f:
         f.write("\n".join(lines) + "\n")
     print("\n".join(lines))
-    print(json.dumps({k: out[k] for k in ("accuracy_differences", "speed_ratios", "accuracy_by_level")}, indent=1))
+    print(json.dumps({k: out[k] for k in ("accuracy_differences", "speed_ratios", "identical_tokens", "accuracy_by_level")}, indent=1))
 
 
 def main():
@@ -266,6 +275,7 @@ def main():
     b = sub.add_parser("g3")
     b.add_argument("--rows", nargs="+", required=True, help="main=path fixed3=path fixed2=path")
     b.add_argument("--tokens", type=int, default=2048)
+    b.add_argument("--name", default="g3", help="file stem of the report (g4 for the 2 x 2)")
     b.add_argument("--out", required=True)
     b.set_defaults(fn=g3)
     args = ap.parse_args()

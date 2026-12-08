@@ -75,6 +75,8 @@ ARMS: dict[str, dict[str, Any]] = {
     "delta_readout": {"pipeline": True, "prune": "delta_readout", "redraft": True},
     # Readout pruning without any exit: LoopSpec plus an every-loop parent check.
     "readout_noexit": {"pipeline": True, "epsilon": 0.0, "prune": "readout", "redraft": True},
+    # The delta rule on the draft without any exit: every token runs every loop.
+    "delta_noexit": {"pipeline": True, "epsilon": 0.0, "prune": "delta", "redraft": True},
     # Control for the exit rule: halt depth drawn at random, independent of the delta.
     "random": {"pipeline": True, "epsilon": 0.5},
 }
@@ -422,7 +424,8 @@ class EngineCells:
         # The random control draws one number per token position, seeded by the prompt,
         # so its halt depths do not depend on how lanes happen to be scheduled.
         self.random_seed = zlib.crc32(repr(list(request.prompt_ids)).encode())
-        self.post_all = cfg.epsilon > 0 or cfg.prune in ("readout", "delta_readout")
+        # A re-draft reads the parent's current token, so it needs every loop's readout too.
+        self.post_all = cfg.epsilon > 0 or cfg.prune in ("readout", "delta_readout") or cfg.redraft
         self.kit = _delta_kit(runner, self.rows)
         self.aliases = 0
         self.max_check_error = 0.0

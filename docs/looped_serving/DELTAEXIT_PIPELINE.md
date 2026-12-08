@@ -241,3 +241,62 @@ Accuracy and decode speed, 200 questions, up to 2,048 new tokens. Intervals are 
 * About a quarter of answers reach the 2,048-token limit (53 of 200 for LoopSpec) and are graded wrong. This affects all arms about equally.
 
 What this stage shows. The design runs inside the LoopSpec engine and is 6% faster than LoopSpec at the same accuracy, 14% with the readout prune. The gain comes from skipping loop 4, which this model does not need on these questions for any token, and from pruning wrong drafts by the readout. The KV delta adds nothing measurable to either. What follows from this is in `docs/looped_serving/PAPER_STRATEGY.md`.
+
+## GPU stage G4: exit on the target, the delta rule on the draft, and both (protocol written 2026-12-07 12:55 PT, before any G4 row existed)
+
+Why. Jiayi, 2026-12-07, after seeing the G3 numbers for LoopSpec, B9 and the readout prune: "You can follow the proposal and test early exit on both target and draft." The reading taken here: the KV delta is the signal on both sides of the speculation. On the target side a token halts when its delta falls below epsilon and its child is verified at that depth. On the draft side a child is pruned when its parent's delta exceeds tau, and re-drafted from the parent's current loop. The readout prune is not part of this stage. If she meant something else, this stage still reports each side alone and both together.
+
+Arms, a 2 x 2. One server process, arms rotated per question, as in G3.
+
+| Arm | Exit on the target (delta < epsilon, verify at the halt depth) | Delta rule on the draft (prune at delta > tau, re-draft) |
+|---|---|---|
+| `loopspec` | no | no |
+| B9 | yes | no |
+| `delta_noexit` (new) | no | yes |
+| B11 (Figure 6) | yes | yes |
+
+`delta_noexit` is B11 with epsilon 0: every token runs 4 loops and its child is verified at loop 4, so it changes when a child is dropped but never which token is emitted. Its tokens should equal LoopSpec's except for bfloat16 drift. The code change is one new entry in `ARMS`, and reading every lane's output after every loop whenever an arm re-drafts (the re-draft needs the parent's current token; B11 already had this through its exit rule).
+
+Frozen: epsilon 0.1 and tau 0.939890, as in G2 and G3. Nothing is refit. A tau sweep is not part of this stage; on the laptop no tau on the calibration grid made B11 faster than B9.
+
+Data and grading: the same 200 validation questions, up to 2,048 new tokens, greedy, graded with `looped.loopdelta.grade_math` as in G3. LoopSpec at commit `41aa710`, Ouro-1.4B at revision `574fa66`, bfloat16, on a fresh pod (the G3 pod was deleted). The GPU type is recorded; if it differs from G3's RTX PRO 6000, speeds are compared only within this stage.
+
+Engine check first (not a result): `delta_noexit` and `loopspec` on the 20-question validation set at 160 tokens, with the delta kernel checked against torch. Reported: how many questions give identical tokens, and that every committed token halted at loop 4.
+
+Comparisons, declared now. Accuracy differences and speed ratios with a paired bootstrap over questions (10,000 draws, seed 0).
+
+* D1: B11 against `loopspec`. What the full design gives over LoopSpec.
+* D2: B11 against B9. Does the delta rule on the draft add anything once the target exits? G2 on 20 questions says no (0.992, 0.982 to 1.003).
+* D3: `delta_noexit` against `loopspec`. The delta rule on the draft alone. Accuracy can differ only by drift.
+* D4: B9 against `loopspec`, as a replication of G3 (speed 1.064, accuracy +1.5 points).
+* Prune precision for B11 and `delta_noexit`: of the pruned children on the committed path, the share whose token was not the one finally emitted, against the share of all first drafts that are wrong.
+
+What is already known and is not being re-litigated: G3's controls (random halting and fixed 3 loops match B9). This stage does not change that reading whatever it shows.
+
+## GPU stage G4: results (2026-12-07)
+
+Rows: `artifacts/looped_serving/deltaexit_pipeline/gpu/runs/g4/g4_main.jsonl` (800 rows: 200 questions, 4 arms) and `g4_check.jsonl` (the engine check). Report: `gpu/report/g4.md`, `g4.json`, `g4_grades.jsonl`. Pod scripts: `scripts/loopspec_gpu/setup_pod.sh`, `run_g4.sh`, `autostop_g4.sh`. GPU: RTX PRO 6000, the same type as G3.
+
+Engine check (20 questions, 160 tokens). All 3,180 tokens of `delta_noexit` halted at loop 4. The delta kernel differed from torch by at most 7.6e-6. `delta_noexit` gave the same tokens as LoopSpec on 15 of 20 questions: all 3 questions where it pruned nothing, and 12 of the 17 where it pruned. A prune changes which lanes share a batch, and in G2 the token-major arm B1, which is also lossless, matched LoopSpec on 10 of 20 for that reason. So the 5 differences are consistent with bfloat16 drift, but the tokens alone do not prove it.
+
+Main result (200 questions, up to 2,048 new tokens).
+
+| Arm | Exit on target | Delta rule on draft | Correct of 200 | Tokens/s | Speed vs LoopSpec | Steps/token | Cells/token |
+|---|---|---|---|---|---|---|---|
+| `loopspec` | no | no | 130 | 233.2 | 1 | 1.303 | 4.605 |
+| B9 | yes | no | 133 | 248.5 | 1.066 (1.054 to 1.077) | 1.248 | 3.816 |
+| `delta_noexit` | no | yes | 134 | 227.2 | 0.974 (0.966 to 0.982) | 1.332 | 4.635 |
+| B11 | yes | yes | 131 | 242.5 | 1.040 (1.028 to 1.051) | 1.280 | 3.853 |
+
+* D1, B11 against LoopSpec: accuracy +0.5 points (-3.5 to +4.0), speed 1.040 (1.028 to 1.051).
+* D2, B11 against B9: accuracy -1.0 point (-4.0 to +1.5), speed 0.976 (0.969 to 0.983). The delta rule on the draft makes the exit arm 2.4% slower. This agrees with G2 (0.992, 0.982 to 1.003) and is now outside zero.
+* D3, `delta_noexit` against LoopSpec: speed 0.974 (0.966 to 0.982), accuracy +2.0 points (-0.5 to +5.0; 6 questions gained, 2 lost). This arm cannot change the model's answer except through drift (its tokens equal LoopSpec's on 99 of 200 questions), so 4 questions is a measure of how much this benchmark moves from drift alone.
+* D4, B9 against LoopSpec: speed 1.066 (1.054 to 1.077), accuracy +1.5 points (-2.0 to +5.5). G3 gave 1.064 and +1.5 points; the correct counts (130 and 133) are the same as in G3.
+
+Prune precision. B11 pruned 5,508 children, 5,401 of them on the committed path; 58 of those (1.1%) held a token that was not the one finally emitted. `delta_noexit`: 5,442 pruned, 53 of 5,255 (1.0%). In B9, 9.9% of first drafts are rejected (21,752 of 219,135). So a parent delta above tau marks drafts that are right more often than average, not less. The re-draft is accepted 99.7% of the time (5,384 of 5,401 in B11), which says it is almost always the same token, issued one loop later. In the first 160 tokens of 20 questions the precision was near the base rate (3 of 31, in G2 and again in this stage's engine check); over full answers the rule fires 2.5 times as often per draft and almost only on right drafts.
+
+Where the cost comes from. With the exit, the rule adds 2.6% steps and 1.0% cells per token (B11 against B9). Without the exit, `delta_noexit` runs 2.2% more steps than LoopSpec and also pays for computing the delta at every loop; this stage has no arm that separates those two. In G2 the same scheduler with neither rule (B4) ran at 1.001 of LoopSpec.
+
+Reading. Exit on the target is the only part that helps (about 6.6%), and G3 already showed that a fixed 3 loops or random halting matches it. The delta rule on the draft, as specified in the proposal with tau frozen at 0.939890, is a small loss with or without the exit. The hypothesis that one KV delta serves both sides is not supported on Ouro-1.4B: on the draft side the signal points the wrong way at this threshold. Not tested here: other values of tau, a draft depth other than 1, sampling, other models.
+
+Deviations. The engine check ran all four arms, not only `delta_noexit` and `loopspec`. The laptop slept during the run, so no rows were copied while it ran; the pod stopped itself 10 minutes after the run ended, was started again for 2 minutes to copy the files (md5 of the row files checked against the pod), and stopped. GPU cost about $3.55 by run time (79 minutes at $2.69 per hour); Runpod's billing record had not caught up when this was written.
