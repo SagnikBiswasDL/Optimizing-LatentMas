@@ -205,9 +205,27 @@ def g3(args):
             "seconds_per_question": sum(rows[q]["decode_seconds"] for q in qids) / len(qids),
         }
         for key in ("prunes", "prune_right", "prune_wrong", "restarts", "drafts", "draft_accepted", "redrafts",
-                    "redraft_accepted"):
+                    "redraft_accepted", "switches", "harmful_switches", "blocked_switches"):
             if any(key in rows[q]["stats"] for q in qids):
                 out["arms"][label][key] = sum(rows[q]["stats"].get(key, 0) for q in qids)
+        entry = out["arms"][label]
+        if entry.get("switches"):
+            # A switch is harmful when the replaced draft is the parent's argmax again at a later loop.
+            per_1000 = lambda ids, rows=rows, key="harmful_switches": (
+                1000 * sum(rows[q]["stats"].get(key, 0) for q in ids) / sum(rows[q]["decode_tokens"] for q in ids)
+            )
+            entry["harmful_switches_per_1000_tokens"] = per_1000(qids)
+            entry["harmful_switches_per_1000_tokens_ci"] = list(boot(qids, per_1000))
+            entry["switches_per_1000_tokens"] = 1000 * entry["switches"] / tokens
+            entry["harmful_share_of_switches"] = entry["harmful_switches"] / entry["switches"]
+        judged = entry.get("prune_right", 0) + entry.get("prune_wrong", 0)
+        if judged:
+            # Of the pruned children on the committed path, the share whose token was not the one emitted.
+            entry["prune_precision"] = entry.get("prune_right", 0) / judged
+        if entry.get("drafts"):
+            entry["first_draft_acceptance"] = entry.get("draft_accepted", 0) / entry["drafts"]
+        if entry.get("redrafts"):
+            entry["redraft_acceptance"] = entry.get("redraft_accepted", 0) / entry["redrafts"]
 
     def diff(a, b):
         fn = lambda ids: sum(grade[(a, q)] - grade[(b, q)] for q in ids) / len(ids)
@@ -231,14 +249,31 @@ def g3(args):
     out["speed_ratios"] = {}
     for a, b in (("B9", "loopspec"), ("B9", "random"), ("random", "loopspec"), ("readout", "B9"),
                  ("readout", "loopspec"), ("fixed3", "loopspec"), ("fixed2", "loopspec"), ("B9", "fixed3"),
-                 ("B11", "loopspec"), ("B11", "B9"), ("delta_noexit", "loopspec"), ("B11", "delta_noexit")):
+                 ("B11", "loopspec"), ("B11", "B9"), ("delta_noexit", "loopspec"), ("B11", "delta_noexit"),
+                 # G5: E1, E2, E3, E4, then the full design against exit alone and against LoopSpec.
+                 ("gap", "loopspec"), ("gap_settled", "gap"), ("exit_gap_settled", "gap_settled"),
+                 ("exit_gap_settled", "exit_gap"), ("exit_gap_settled", "B9"), ("exit_gap", "B9"),
+                 ("exit_gap_settled", "loopspec"), ("exit_gap", "loopspec"), ("gap_settled", "loopspec")):
         if a in groups and b in groups:
             out["accuracy_differences"][f"{a}-{b}"] = diff(a, b)
             out["speed_ratios"][f"{a}/{b}"] = speed(a, b)
     out["identical_tokens"] = {
         f"{a}=={b}": sum(groups[a][q]["output_ids"] == groups[b][q]["output_ids"] for q in qids)
-        for a, b in (("delta_noexit", "loopspec"), ("B11", "B9")) if a in groups and b in groups
+        for a, b in (("delta_noexit", "loopspec"), ("B11", "B9"), ("gap", "loopspec"), ("gap_settled", "loopspec"),
+                     ("gap_settled", "gap"), ("exit_gap", "B9"), ("exit_gap_settled", "B9"),
+                     ("exit_gap_settled", "exit_gap"))
+        if a in groups and b in groups
     }
+    out["harmful_switch_differences_per_1000_tokens"] = {}
+    for a, b in (("gap_settled", "gap"), ("exit_gap_settled", "exit_gap")):
+        if a in groups and b in groups:
+            fn = lambda ids, a=a, b=b: 1000 * (
+                sum(groups[a][q]["stats"].get("harmful_switches", 0) for q in ids)
+                / sum(groups[a][q]["decode_tokens"] for q in ids)
+                - sum(groups[b][q]["stats"].get("harmful_switches", 0) for q in ids)
+                / sum(groups[b][q]["decode_tokens"] for q in ids)
+            )
+            out["harmful_switch_differences_per_1000_tokens"][f"{a}-{b}"] = {"difference": fn(qids), "ci": list(boot(qids, fn))}
     levels = sorted({groups[next(iter(groups))][q].get("level") for q in qids})
     out["accuracy_by_level"] = {
         label: {str(lv): sum(grade[(label, q)] for q in qids if rows[q].get("level") == lv) for lv in levels}
@@ -260,7 +295,12 @@ def g3(args):
     with open(os.path.join(args.out, args.name + ".md"), "w") as f:
         f.write("\n".join(lines) + "\n")
     print("\n".join(lines))
-    print(json.dumps({k: out[k] for k in ("accuracy_differences", "speed_ratios", "identical_tokens", "accuracy_by_level")}, indent=1))
+    print(json.dumps({k: out[k] for k in ("accuracy_differences", "speed_ratios", "identical_tokens",
+                                          "harmful_switch_differences_per_1000_tokens", "accuracy_by_level")}, indent=1))
+    extra = ("steps_per_token", "cells_per_token", "prunes", "prune_right", "prune_wrong", "prune_precision", "first_draft_acceptance",
+             "redraft_acceptance", "restarts", "switches", "harmful_switches", "blocked_switches",
+             "harmful_switches_per_1000_tokens", "harmful_switches_per_1000_tokens_ci")
+    print(json.dumps({label: {k: e[k] for k in extra if k in e} for label, e in out["arms"].items()}, indent=1))
 
 
 def main():

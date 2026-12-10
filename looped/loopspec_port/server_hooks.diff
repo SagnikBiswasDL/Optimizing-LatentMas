@@ -22,7 +22,7 @@ index 648de62..8b9a737 100644
      # RecurrentCudaGraphRunner then captures only the sizes each role needs.
      graph_batch_sizes = {size for sizes in role_batch_sizes.values() for size in sizes}
 diff --git a/sglang_recurrent/server/loopspec_scheduler.py b/sglang_recurrent/server/loopspec_scheduler.py
-index 25671dd..a64c333 100644
+index 25671dd..0347644 100644
 --- a/sglang_recurrent/server/loopspec_scheduler.py
 +++ b/sglang_recurrent/server/loopspec_scheduler.py
 @@ -4,7 +4,9 @@ This module owns its request loop rather than subclassing SGLang's Scheduler.
@@ -39,7 +39,7 @@ index 25671dd..a64c333 100644
      register_recurrent_models,
      use_recurrent_tokenizer_special_tokens,
  )
-+from ..loopspec.deltaexit import arm_config, generate_deltaexit
++from ..loopspec.deltaexit import config_from_control, generate_deltaexit
  from ..loopspec.executor import generate_loopspec
  from .metrics import log_decode_metrics
  
@@ -64,7 +64,7 @@ index 25671dd..a64c333 100644
  def _unsupported_options(request: TokenizedGenerateReqInput) -> list[str]:
      """List unsupported request features; an empty list means none were found.
  
-@@ -345,14 +362,35 @@ def _run_request(
+@@ -345,14 +362,29 @@ def _run_request(
              _send_output(send_to_detokenizer, req)
          return req.finished()
  
@@ -93,13 +93,7 @@ index 25671dd..a64c333 100644
 +            runner,
 +            req.origin_input_ids,
 +            params.max_new_tokens,
-+            arm_config(
-+                arm,
-+                epsilon=float(control.get("epsilon", 0.0)),
-+                tau=float(control.get("tau", "inf")),
-+                depth=runner.recurrent_stages,
-+                random_halt=float(control.get("random_halt", 0.0)),
-+            ),
++            config_from_control(control, depth=runner.recurrent_stages),
 +            should_stop=should_stop,
 +            stop_ids=sorted(runner.model_config.hf_eos_token_id or ()),
 +            keep_lanes=bool(control.get("lanes", False)),
@@ -108,7 +102,7 @@ index 25671dd..a64c333 100644
      # The callback and executor must agree on the entire committed sequence.
      if list(req.output_ids) != list(output_ids):
          raise RuntimeError("LoopSpec request state diverged from pipeline output")
-@@ -367,6 +405,26 @@ def _run_request(
+@@ -367,6 +399,26 @@ def _run_request(
  
      output_token_count = len(req.output_ids)
      decode_started_at = stats.pop("decode_started_at", None)

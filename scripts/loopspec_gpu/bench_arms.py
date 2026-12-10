@@ -19,6 +19,9 @@ p.add_argument("--tokens", type=int, default=160)
 p.add_argument("--arms", required=True)
 p.add_argument("--epsilon", type=float, default=0.1)
 p.add_argument("--tau", type=float, default=0.939890)
+p.add_argument("--tau0", type=float, default=0.125, help="logit-gap threshold of the gap prune rules")
+p.add_argument("--alpha", type=float, default=0.0, help="KV-delta weight of the gap_settled rule")
+p.add_argument("--alpha-file", default=None, help="read alpha from this file (written by calibrate_gap.py)")
 p.add_argument("--repeats", type=int, default=1)
 p.add_argument("--random-halt", type=float, default=0.0)
 p.add_argument("--limit", type=int, default=None)
@@ -28,6 +31,8 @@ p.add_argument("--port", type=int, default=30000)
 p.add_argument("--control", default=os.environ.get("DELTAEXIT_CONTROL", "/workspace/deltaexit/control.json"))
 p.add_argument("--stats", default=os.environ.get("DELTAEXIT_STATS", "/workspace/deltaexit/stats.jsonl"))
 args = p.parse_args()
+if args.alpha_file:
+    args.alpha = float(open(args.alpha_file).read().strip())
 
 arms = args.arms.split(",")
 rows = [json.loads(line) for line in open(args.prompts)][: args.limit]
@@ -48,7 +53,8 @@ def last_stats():
 
 def run(arm, ids, tokens, tag):
     control = {"arm": arm, "epsilon": args.epsilon, "tau": args.tau, "tag": tag,
-               "lanes": args.lanes, "check": args.check, "random_halt": args.random_halt}
+               "lanes": args.lanes, "check": args.check, "random_halt": args.random_halt,
+               "tau0": args.tau0, "alpha": args.alpha}
     tmp = args.control + ".tmp"
     with open(tmp, "w") as handle:
         json.dump(control, handle)
@@ -94,7 +100,8 @@ with open(args.out, "a") as out:
                 tag = f"{row['question_id']}-{arm}-{repeat}-{time.time()}"
                 result = run(arm, row["input_ids"], args.tokens, tag)
                 result.update(question_id=row["question_id"], level=row.get("level"), repeat=repeat,
-                              gold=row.get("gold"), prompt_tokens=len(row["input_ids"]))
+                              gold=row.get("gold"), prompt_tokens=len(row["input_ids"]),
+                              epsilon=args.epsilon, tau0=args.tau0, alpha=args.alpha)
                 out.write(json.dumps(result) + "\n")
                 out.flush()
                 rate = result["decode_tokens"] / result["decode_seconds"] if result["decode_seconds"] else float("nan")

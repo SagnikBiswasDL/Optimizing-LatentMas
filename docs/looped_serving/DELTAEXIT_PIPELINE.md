@@ -300,3 +300,142 @@ Where the cost comes from. With the exit, the rule adds 2.6% steps and 1.0% cell
 Reading. Exit on the target is the only part that helps (about 6.6%), and G3 already showed that a fixed 3 loops or random halting matches it. The delta rule on the draft, as specified in the proposal with tau frozen at 0.939890, is a small loss with or without the exit. The hypothesis that one KV delta serves both sides is not supported on Ouro-1.4B: on the draft side the signal points the wrong way at this threshold. Not tested here: other values of tau, a draft depth other than 1, sampling, other models.
 
 Deviations. The engine check ran all four arms, not only `delta_noexit` and `loopspec`. The laptop slept during the run, so no rows were copied while it ran; the pod stopped itself 10 minutes after the run ended, was started again for 2 minutes to copy the files (md5 of the row files checked against the pod), and stopped. GPU cost about $3.55 by run time (79 minutes at $2.69 per hour); Runpod's billing record had not caught up when this was written.
+
+## GPU stage G5: logit-gap pruning, with and without the KV-settled gate (protocol written 2026-12-10 00:35 PT, before any G5 row existed)
+
+Why. Jiayi, 2026-12-09 23:07 PT, with an updated proposal (`docs/jiayi/looped-deltaexit-proposal.pdf`, not committed): G4 killed the old prune rule (prune when the parent's KV delta is large). The new rule takes its trigger from LoopCache ([arXiv 2611.24301](https://arxiv.org/abs/2611.24301)) and uses the KV delta as a reason to wait instead: prune when the logit gap is large and the KV has settled. She asks for a five-arm matrix plus the exit-only arm that is already done.
+
+Definitions, fixed now.
+
+* Logit gap, as in LoopCache's equation 2. A parent token has run loop t and its child was drafted from an earlier loop with token x. Let s be the argmax of the parent's readout at loop t. The gap is z_t(s) − z_t(x), in raw logits, 0 when s = x. Logits are taken as the server produces them (bfloat16), widened to float32 for the subtraction.
+* Fixed-threshold rule (LoopCache's rule): when s ≠ x and the gap ≥ tau0, drop the child and everything after it and re-draft from s. tau0 = 0.125, LoopCache's value. With tau0 = 0 this is the readout (top-1) prune of G2 and G3.
+* Gap-plus-settled rule (the proposal's): the same, but the gap must reach tau0 × (1 + alpha × Δ), where Δ is the parent's cross-loop KV delta at loop t (the same quantity the exit rule uses).
+* The rule is checked at every loop of the parent after the draft and before the loop where the parent halts. A re-draft can itself be replaced at a later loop.
+* Harmful switch, as in LoopCache's equation 1: a switch away from draft x at loop t is harmful when x is the parent's argmax again at some later loop up to its halt loop.
+
+Stage 0b, offline, on calibration data only. Run the 40 calibration questions (8 per level, the set used for the random-halting rate in G3; none is a validation question) at full length with every token running 4 loops and no pruning, and log for every committed token the argmax at each loop, the KV delta at loops 2 to 4, and at each loop the gap from that loop's argmax to each earlier loop's argmax. From these trajectories, by simulation of each rule on each token:
+
+* the share of argmax changes that a 0.125 gap threshold blocks (bfloat16 logits of magnitude 16 or more are spaced 0.125 apart, so the expectation written here is: very few, and the fixed-threshold rule will behave like the top-1 prune);
+* harmful-switch probability against the gap (LoopCache's Figure 7) and against Δ, and the rank correlation of gap and Δ over switches;
+* for the fixed rule at tau0 in {0, 0.125, 0.25, 0.5, 1, 2, 4} and the gated rule at tau0 = 0.125 and alpha in {0, 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256}: switches, harmful switches, and mean head start. Head start is the number of loops the surviving child has already run when its parent commits, 0 if the child is rejected; LoopSpec's is 3 for a right first draft and 0 otherwise. The robust variant (the condition at two consecutive loops) is evaluated here only.
+
+Choosing alpha. alpha is the grid value with the largest mean head start on the calibration trajectories (no exit), ties to the smaller alpha. It is frozen in `alpha.txt` by the run script before the first validation request is sent.
+
+Kill rule for the gate, from the proposal ("kill the new prune rule if it does not cut harmful switches versus fixed-tau at matched speedup"), made concrete here: the gate fails Stage 0b if the chosen alpha is 0, that is, if no alpha on the grid gives more head start than the fixed rule. If it fails, that is recorded as the Stage 0b result, and the matrix is still run so the gate is measured on the engine: alpha is then the smallest grid value that at least halves the fixed rule's harmful switches on calibration (the largest grid value if none does).
+
+Main run: six arms in one server process, rotated per question, the same 200 validation questions, up to 2,048 new tokens, greedy, bfloat16, LoopSpec at `41aa710`, Ouro-1.4B at `574fa66`, epsilon = 0.1, tau0 = 0.125, alpha from Stage 0b. The proposal's renumbered IDs are on the left; the code names differ because B4 and B5 already mean other things in `deltaexit.py`.
+
+| Proposal ID | Arm in code | Exit on target | Prune on draft |
+|---|---|---|---|
+| B3 | `loopspec` | no | none |
+| B4 | `B9` | yes | none |
+| B5 | `gap` | no | fixed threshold |
+| B6 | `gap_settled` | no | gap plus settled |
+| B7 | `exit_gap_settled` | yes | gap plus settled |
+| B8 | `exit_gap` | yes | fixed threshold |
+
+Comparisons, declared now. Speed is the ratio of decode tokens per second (ratio of sums); accuracy is `looped.loopdelta.grade_math`; intervals are paired bootstraps over questions (10,000 draws, seed 0).
+
+* E1, B5 against B3: does pruning help at all.
+* E2, B6 against B5: the gate against the fixed threshold, no exit. Also harmful switches per 1,000 tokens.
+* E3, B7 against B6: the exit on top of the gated prune.
+* E4, B7 against B8: the gate inside the full design.
+* Also reported: B7 against B4 (what pruning adds to the exit), B7 and B8 against B3, prune precision (pruned children on the committed path whose token was not the one emitted), re-draft acceptance, steps and cells per token. B5 and B6 cannot change the answer except through bfloat16 drift; the count of questions with identical tokens to `loopspec` is reported.
+
+Already known, and not changed by this stage: a fixed 3 loops reaches 1.125 and random halting 1.077 at the exit arm's accuracy (G3); the top-1 prune reached 1.118 without the exit (G2, 20 questions) and 1.141 with it (G3).
+
+Engine checks before any result (calibration questions, 160 tokens): `gap` at tau0 = 0 must give the same tokens, steps and cells as `readout_noexit`, and `exit_gap` at tau0 = 0 the same as `readout`; the gated arms at alpha = 0 must give the same as the fixed arms; a gap must be exactly 0 whenever the argmax equals the draft; the logging arm must give the same tokens as `loopspec`; the delta kernel is checked against torch.
+
+## GPU stage G5: engine checks and Stage 0b results (2026-12-10 00:52 PT)
+
+Pod `deltaexit-g5` (`b5mv5m3lp6fs9j`), one RTX PRO 6000, $2.69 per hour, created 00:39 PT. Files: `artifacts/looped_serving/deltaexit_pipeline/gpu/runs/g5/`.
+
+Engine checks (12 calibration questions, 160 tokens, check mode; `g5_check_tau0.jsonl`, `g5_check_real.jsonl`). All passed: `gap` and `gap_settled` at tau0 = 0 gave the tokens, steps, cells and prunes of `readout_noexit` on 12 of 12; `exit_gap` and `exit_gap_settled` at tau0 = 0 those of `readout` on 12 of 12; at tau0 = 0.125 and alpha = 0 the gated arms equalled the fixed arms on 12 of 12; the logging arm gave `loopspec`'s tokens on 12 of 12 and ran every token for 4 loops; no gap was negative, and every gap was exactly 0 when the argmax equalled the draft; the delta kernel differed from torch by at most 7.6e-6. The scheduler has the same checks on a toy model in `tests/test_loopspec_port_gap.py`, where the offline simulator also reproduces the engine's switch and harmful-switch counts exactly. On the GPU the two agree to within bfloat16 drift (230 against 235 switches on the 12 questions): one question's tokens diverged between the logging arm and the `gap` arm at a final-loop tie.
+
+A correction to the protocol's wording: the server hands back float32 logits, but they are computed in bfloat16, so the gaps are still multiples of 0.125 (quantiles of the gap at an argmax change: 0.125, 0.375, 0.875, 1.875, 3.5 at the 10th, 25th, 50th, 75th and 90th percentile).
+
+Stage 0b (`g5_cal_trace.jsonl`, `g5_stage0b.json`): 40 calibration questions, 48,307 committed tokens, every token run for 4 loops, nothing pruned.
+
+* The loop-1 draft is the emitted token for 90.1% of tokens; the loop-2 argmax for 95.9%; the loop-3 argmax for 98.4%.
+* The argmax changes 5,966 times (124 per 1,000 tokens; 4,295 at loop 2 and 1,671 at loop 3). If the draft followed every change, 12.7% of the changes would be harmful (the old draft comes back) and 79% would land on the emitted token.
+* A 0.125 threshold blocks 4.9% of the changes (those with a gap of exactly 0). As expected, the fixed-threshold rule at LoopCache's value is nearly the top-1 prune on this model.
+* The gap predicts harm, as in LoopCache's Figure 7: 36% harmful at gap 0, 34% at 0.125, 23% at 0.25 to 0.5, 12% at 0.5 to 1, 4% at 1 to 2, 1% at 2 to 4, none of 473 at 4 and above (rank correlation of gap and harm −0.34).
+* The KV delta does not, taken alone: 13.1%, 13.5% and 11.6% harmful in the lowest, middle and highest third of delta (rank correlation −0.02). Gap and delta are correlated at 0.43.
+
+| Rule (no exit) | Switches | Harmful | Harmful per 1,000 tokens | Mean head start (loops) |
+|---|---|---|---|---|
+| LoopSpec (never switch) | 0 | 0 | 0 | 2.7027 |
+| Fixed, tau0 = 0 (top-1) | 5,966 | 759 | 15.7 | 2.8277 |
+| Fixed, tau0 = 0.125 | 5,685 | 651 | 13.5 | 2.8284 |
+| Fixed, tau0 = 0.25 | 5,179 | 463 | 9.6 | 2.8292 |
+| Fixed, tau0 = 0.5 | 4,378 | 237 | 4.9 | 2.8238 |
+| Fixed, tau0 = 1 | 3,318 | 67 | 1.4 | 2.8030 |
+| Fixed, tau0 = 2 | 1,971 | 10 | 0.2 | 2.7633 |
+| Gated, alpha = 0.5 or 1 | 5,185 | 464 | 9.6 | 2.8291 |
+| Gated, alpha = 2 (chosen) | 5,175 | 460 | 9.5 | 2.8292 |
+| Gated, alpha = 4 | 4,991 | 364 | 7.5 | 2.8289 |
+| Gated, alpha = 8 | 4,739 | 257 | 5.3 | 2.8280 |
+| Gated, alpha = 16 | 4,327 | 129 | 2.7 | 2.8202 |
+| Gated, alpha = 32 | 3,793 | 47 | 1.0 | 2.8008 |
+| Gated, alpha = 64 | 3,086 | 8 | 0.2 | 2.7751 |
+| Fixed, tau0 = 0.125, two loops in a row | 3,737 | 107 | 2.2 | 2.7679 |
+| Gated, alpha = 2, two loops in a row | 3,484 | 63 | 1.3 | 2.7665 |
+
+Decision by the declared rule: alpha = 2 (largest mean head start, 2.8292 against 2.8284 for the fixed rule), written to `alpha.txt` at 08:51:47 UTC, before the first validation request. The gate passes the declared kill rule, but only just: its margin over the fixed rule is 0.0008 loops per token, and at alpha = 2 it is the fixed rule at tau0 = 0.25 in all but 4 switches (the gate lifts the threshold by one bfloat16 step).
+
+What Stage 0b says before any wall-clock number:
+
+* The gate does cut harmful switches at a given head start: alpha = 8 keeps the fixed rule's head start (2.8280 against 2.8284) with 257 harmful switches instead of 651, a 61% cut.
+* Harmful switches cost almost nothing here. Across every rule that switches at all, head start stays between 2.80 and 2.83. Every pruning rule is bounded by the same ceiling: 90.1% of first drafts are already right, so the most any rule can add over LoopSpec is about 0.13 loops of head start per token, on a base of 2.70.
+* The robust variant (two loops in a row) loses about half of that gain, because with 4 loops there is only one chance to act at loop 3.
+
+Not declared in advance, done after seeing the tables: the gate's cut in harmful switches is largely a loop effect. The delta is about 0.37 at loop 2 and 0.10 at loop 3 (medians at an argmax change), so the gate mostly sets a higher bar at loop 2. A fixed threshold per loop (0.5 at loop 2, 0.25 at loop 3) gives 4,855 switches, 290 harmful and head start 2.8290, close to alpha = 8. Within loop 2 and within a gap bin, high-delta changes are not consistently more harmful than low-delta ones (47.7% against 37.9% below 0.25; 32.1% against 33.8% at 0.25 to 0.5; 19.6% against 14.2% at 0.5 to 1; 4.9% against 4.3% at 1 to 2).
+
+## GPU stage G5: results of the six-arm run (2026-12-10 02:35 PT)
+
+Rows: `gpu/runs/g5/g5_main.jsonl` (1,200 rows: 6 arms on 200 validation questions, tau0 = 0.125, alpha = 2, epsilon = 0.1). Report: `gpu/report/g5.json`, `g5.md`, `g5_grades.jsonl`. The run took 87 minutes with no server error.
+
+| Proposal ID | Arm | Correct of 200 | Tokens/s | Speed against LoopSpec (95% interval) | Steps per token | Cells per token |
+|---|---|---|---|---|---|---|
+| B3 | `loopspec` | 130 | 235.7 | 1.000 | 1.303 | 4.60 |
+| B4 | `B9` (exit only) | 133 | 250.7 | 1.064 (1.053 to 1.075) | 1.248 | 3.82 |
+| B5 | `gap` (fixed threshold) | 133 | 258.2 | 1.096 (1.084 to 1.108) | 1.176 | 4.22 |
+| B6 | `gap_settled` (gap plus settled) | 130 | 256.7 | 1.089 (1.077 to 1.102) | 1.176 | 4.23 |
+| B7 | `exit_gap_settled` (full design) | 130 | 268.9 | 1.141 (1.129 to 1.153) | 1.156 | 3.56 |
+| B8 | `exit_gap` (fixed threshold plus exit) | 131 | 268.3 | 1.139 (1.125 to 1.151) | 1.161 | 3.56 |
+
+No accuracy difference between any two arms excludes 0 (largest: 3 questions of 200). B3 and B4 repeat G4 (130 and 133 correct; 1.064 here against 1.066).
+
+The declared comparisons:
+
+| Comparison | Speed ratio (95% interval) | Accuracy difference |
+|---|---|---|
+| E1, B5 against B3: does pruning help | 1.096 (1.084 to 1.108) | +3 questions |
+| E2, B6 against B5: gate against fixed threshold | 0.994 (0.987 to 1.001) | −3 |
+| E3, B7 against B6: exit on top of the gated prune | 1.047 (1.038 to 1.056) | 0 |
+| E4, B7 against B8: gate inside the full design | 1.002 (0.996 to 1.009) | −1 |
+| B7 against B4: pruning on top of the exit | 1.073 (1.062 to 1.083) | −3 |
+| B8 against B4 | 1.070 (1.060 to 1.080) | −2 |
+
+Prune statistics:
+
+| Arm | Switches per 1,000 tokens | Harmful switches per 1,000 tokens (95% interval) | Blocked changes | Prune precision | Re-draft accepted | First draft accepted |
+|---|---|---|---|---|---|---|
+| B5 `gap` | 119.4 | 13.9 (12.8 to 14.9) | 1,302 | 89.3% | 79.7% | 88.8% |
+| B6 `gap_settled` | 109.4 | 9.7 (8.8 to 10.6) | 4,164 | 92.0% | 82.4% | 89.0% |
+| B8 `exit_gap` | 106.6 | 10.2 (9.3 to 11.1) | 858 | 90.8% | 81.1% | 88.8% |
+| B7 `exit_gap_settled` | 96.0 | 7.1 (6.5 to 7.8) | 2,895 | 92.9% | 83.1% | 89.3% |
+
+Prune precision is the share of pruned drafts on the committed path whose token was not the one emitted. The gate cuts harmful switches by 4.2 per 1,000 tokens without the exit (3.5 to 4.9) and by 3.1 with it (2.4 to 3.7), about 30%, as Stage 0b predicted (13.5 to 9.5 on calibration). Halt depths with the exit are unchanged by pruning (62% at loop 3, 38% at loop 4). B5 and B6 are lossless in exact arithmetic; under bfloat16 their tokens equal `loopspec`'s on 58 and 52 of the 200 questions, and their accuracy is the same within noise.
+
+Reading.
+
+* The logit-gap prune works where the KV-delta prune did not. It prunes drafts that are wrong 89 to 93% of the time (the delta rule in G4: 1%), and it is worth about 10% without the exit and about 7% on top of the exit. Pruning and exit add up: 1.14 against LoopSpec for the full design.
+* The KV-settled gate does what it was designed to do to the count (about 30% fewer harmful switches) and nothing to the speed: 0.994 without the exit and 1.002 with it, both intervals containing 1. Stage 0b showed the same thing offline: head start barely moves across rules that differ several-fold in harmful switches (2.80 to 2.83 loops), and every pruning rule is capped at about 0.13 loops of head start per token.
+* The proposal's kill rule, "kill the new prune rule if it does not cut harmful switches versus fixed-tau at matched speedup", is met as worded (fewer harmful switches at the same speed), but the gate buys no speed and no accuracy. As a speed method, B7 is B8.
+* The fixed threshold itself is not new here. At tau0 = 0.125 it blocks 5% of argmax changes, and the top-1 prune (tau0 = 0) plus the exit already reached 1.141 in G3, the same number as B7 and B8 in this stage.
+* The exit is still matched by a fixed depth: 3 loops for every token gave 1.125 at the exit arm's accuracy in G3. A fixed 3 loops plus the gap prune has not been run; from these numbers it would be expected to be at or above B7.
+
+So what stands on Ouro-1.4B is: draft pruning by the readout (top-1 or LoopCache's gap) on LoopSpec's pipeline gives about 10%, a shallower target gives about 4 to 6% more, and the KV delta contributes to neither beyond what a constant does. Not tested here: alpha other than 2 on the engine (Stage 0b predicts fewer harmful switches and the same head start up to alpha = 8), the two-loops-in-a-row variant on the engine (Stage 0b predicts a loss), sampling, models with more loops.
+
+Deviations. Two helper processes started on the laptop in detached mode died with their shell (the sleep guard and the copy loop); both were restarted as one foreground job at 00:53 PT and copied the rows every 3 minutes from then on. The analysis script first computed prune precision from the wrong counter (the share of pruned drafts that were right); corrected before this section was written. Cost: the pod ran from 00:39 to 02:28 PT and was stopped by hand one minute before its own timer; the balance went from $173.06 to $168.22 ($4.84). The pod is stopped, not deleted; its 20 GB volume still holds the run files, which are also on the laptop with matching md5 sums.

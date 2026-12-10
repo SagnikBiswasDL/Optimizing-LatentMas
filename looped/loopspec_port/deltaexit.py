@@ -10,9 +10,10 @@ KV timelines) and changes only which lanes run and when a token commits:
   writing its existing KV slot ID into that timeline's request mapping
   (an alias: no K/V bytes are copied and no new slot is allocated);
 * a child branch is verified against the parent's halt-depth readout;
-* optionally the child is pruned early (by the parent's delta, or by the
-  parent's own readout as a control) and re-drafted from the parent's
-  current loop.
+* optionally the child is pruned early and re-drafted from the parent's
+  current loop. The trigger is the parent's delta, the parent's own readout,
+  or the logit gap between the parent's current argmax and the draft
+  (LoopCache's rule), optionally with a threshold that grows with the delta.
 
 run_schedule is the scheduler used for the offline reference study
 (looped/deltaexit_pipeline.py in the research repo), with three hooks added
@@ -36,7 +37,8 @@ import triton.language as tl
 from .request import RecurrentRequest
 
 
-PRUNE_RULES = ("none", "delta", "readout", "delta_readout")
+PRUNE_RULES = ("none", "delta", "readout", "delta_readout", "gap", "gap_settled")
+GAP_RULES = ("gap", "gap_settled")
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,12 @@ class ExitConfig:
     redraft: bool = False
     # Control: ignore the delta and halt after the third loop with this probability.
     random_halt: float = 0.0
+    # Gap rules: prune when the parent's argmax s differs from the draft x and
+    # z(s) - z(x) >= tau0 ("gap"), or >= tau0 * (1 + alpha * delta) ("gap_settled").
+    tau0: float = 0.125
+    alpha: float = 0.0
+    # Log, for every lane and loop, the gap from the argmax to each earlier loop's argmax.
+    trace: bool = False
 
     def __post_init__(self) -> None:
         if self.depth < 1:
@@ -62,6 +70,10 @@ class ExitConfig:
             raise ValueError("tau must be at least epsilon")
         if self.redraft and self.prune == "none":
             raise ValueError("a re-draft needs a prune rule")
+        if self.tau0 < 0 or self.alpha < 0:
+            raise ValueError("tau0 and alpha must not be negative")
+        if self.trace and (self.prune != "none" or self.epsilon > 0 or not self.pipeline):
+            raise ValueError("the trace needs the plain pipeline: no exit and no prune")
 
 
 ARMS: dict[str, dict[str, Any]] = {
@@ -79,21 +91,47 @@ ARMS: dict[str, dict[str, Any]] = {
     "delta_noexit": {"pipeline": True, "epsilon": 0.0, "prune": "delta", "redraft": True},
     # Control for the exit rule: halt depth drawn at random, independent of the delta.
     "random": {"pipeline": True, "epsilon": 0.5},
+    # LoopCache's fixed-threshold gap rule on the pipeline, without and with the exit.
+    "gap": {"pipeline": True, "epsilon": 0.0, "prune": "gap", "redraft": True},
+    "exit_gap": {"pipeline": True, "prune": "gap", "redraft": True},
+    # The gap rule with a threshold that grows with the parent's KV delta.
+    "gap_settled": {"pipeline": True, "epsilon": 0.0, "prune": "gap_settled", "redraft": True},
+    "exit_gap_settled": {"pipeline": True, "prune": "gap_settled", "redraft": True},
+    # The plain pipeline with every loop's readout, delta and gaps logged.
+    "trace": {"pipeline": True, "epsilon": 0.0, "trace": True},
 }
 
 
 def arm_config(
     arm: str, *, epsilon: float, tau: float = float("inf"), depth: int = 4, random_halt: float = 0.0,
+    tau0: float = 0.125, alpha: float = 0.0,
 ) -> ExitConfig:
     spec = dict(ARMS[arm])
     spec.setdefault("epsilon", epsilon)
     if spec.get("prune") in ("delta", "delta_readout"):
         spec["tau"] = tau
+    if spec.get("prune") in GAP_RULES:
+        spec["tau0"] = tau0
+    if spec.get("prune") == "gap_settled":
+        spec["alpha"] = alpha
     if arm == "random":
         if not 0.0 < random_halt <= 1.0:
             raise ValueError("the random arm needs a halt probability in (0, 1]")
         spec["random_halt"] = random_halt
     return ExitConfig(depth=depth, **spec)
+
+
+def config_from_control(control: dict[str, Any], *, depth: int) -> ExitConfig:
+    """Build the arm named by one experiment control record (see the server hook)."""
+    return arm_config(
+        control["arm"],
+        epsilon=float(control.get("epsilon", 0.0)),
+        tau=float(control.get("tau", "inf")),
+        depth=depth,
+        random_halt=float(control.get("random_halt", 0.0)),
+        tau0=float(control.get("tau0", 0.125)),
+        alpha=float(control.get("alpha", 0.0)),
+    )
 
 
 @dataclass
@@ -110,6 +148,11 @@ class Lane:
     halted: bool = False
     readouts: list[int] = field(default_factory=list)
     deltas: list[float] = field(default_factory=list)
+    # Last loop's logit gaps, argmax minus each probed token (see EngineCells.probes).
+    gaps: tuple[float, ...] = ()
+    gap_log: list[list[float]] = field(default_factory=list)
+    # (loop, replaced draft token) for every prune this lane fired on its child.
+    switches: list[tuple[int, int]] = field(default_factory=list)
     child: "Lane | None" = None
     spawned: list["Lane"] = field(default_factory=list)
     outcome: str | None = None  # accepted | rejected | pruned | tail
@@ -142,9 +185,12 @@ def run_schedule(
 ) -> dict[str, Any]:
     """Decode greedily under cfg. Return the committed tokens and the work ledger.
 
-    cells supplies spawn(lane), advance(lanes) -> [(readout, delta)], halt(lane),
+    cells supplies spawn(lane), advance(lanes) -> [(readout, delta, gaps)], halt(lane),
     drop(lane), commit(lane), end_step(lanes) and finish(). delta is unused for a
-    lane's first loop. drop removes that lane and every later position.
+    lane's first loop. gaps may be omitted; for a gap rule its first entry is the
+    logit gap from the readout's argmax to the lane's current child token, and
+    for the trace it holds the gap to each earlier loop's argmax.
+    drop removes that lane and every later position.
     on_commit receives the committed completion and returns True to stop; without
     it, generation stops on a token in stop_ids.
     """
@@ -159,6 +205,7 @@ def run_schedule(
         "drafts": 0, "draft_accepted": 0, "draft_rejected": 0, "draft_pruned": 0,
         "redrafts": 0, "redraft_accepted": 0, "redraft_rejected": 0, "redraft_pruned": 0,
         "restarts": 0, "prunes": 0, "prune_right": 0, "prune_wrong": 0,
+        "switches": 0, "harmful_switches": 0, "blocked_switches": 0,
     }
 
     def spawn(parent: Lane | None, token: int, kind: str, step: int) -> Lane:
@@ -199,9 +246,12 @@ def run_schedule(
         res["cells"] += len(running)
         res["widths"][len(running)] = res["widths"].get(len(running), 0) + 1
         ran = set()
-        for lane, (readout, delta) in zip(running, results):
+        for lane, (readout, delta, *rest) in zip(running, results):
             lane.loops += 1
             lane.readouts.append(int(readout))
+            lane.gaps = tuple(rest[0]) if rest else ()
+            if cfg.trace:
+                lane.gap_log.append([float(x) for x in lane.gaps])
             if lane.loops >= 2:
                 lane.deltas.append(float(delta))
                 if float(delta) < cfg.epsilon:
@@ -229,7 +279,15 @@ def run_schedule(
                         fire = lane.readouts[-1] != child.token
                     elif cfg.prune == "delta_readout":
                         fire = lane.deltas[-1] > cfg.tau and lane.readouts[-1] != child.token
+                    elif cfg.prune in GAP_RULES and lane.readouts[-1] != child.token:
+                        need = cfg.tau0
+                        if cfg.prune == "gap_settled":
+                            need = cfg.tau0 * (1.0 + cfg.alpha * lane.deltas[-1])
+                        fire = lane.gaps[0] >= need
+                        if not fire:
+                            res["blocked_switches"] += 1
                     if fire:
+                        lane.switches.append((lane.loops, child.token))
                         child.pruned_at = lane.loops
                         drop(lane, "pruned", "waste_pruned")
                         res["prunes"] += 1
@@ -246,6 +304,10 @@ def run_schedule(
             for kid in root.spawned:
                 if kid.outcome == "pruned":
                     res["prune_right" if kid.token != nxt else "prune_wrong"] += 1
+            # A switch is harmful when the replaced draft is the argmax again at a later loop.
+            for loop, old in root.switches:
+                res["switches"] += 1
+                res["harmful_switches"] += old in root.readouts[loop:]
             child = root.child
             accepted = child is not None and child.token == nxt
             if child is not None and not accepted:
@@ -262,6 +324,8 @@ def run_schedule(
                     "ordinal": root.ordinal, "token": root.token, "kind": root.kind,
                     "halt": root.loops, "readouts": list(root.readouts), "deltas": list(root.deltas),
                 })
+                if cfg.trace:
+                    res["lanes"][-1]["gaps"] = root.gap_log
             cells.commit(root)
             stopped = on_commit(out) if on_commit is not None else nxt in stop
             if stopped or len(out) >= max_new_tokens:
@@ -331,6 +395,9 @@ def _kv_delta_kernel(
     tl.store(out + bid * rows + row, num / tl.maximum(den, 1e-12))
 
 
+PROBES = 3  # most tokens whose logit is read per lane and loop (depth - 1 for the trace)
+
+
 class _DeltaKit:
     """Per-runner buffers for the delta kernel and the one-sync-per-step readback."""
 
@@ -357,7 +424,11 @@ class _DeltaKit:
         self.slots_numpy = self.slots_host.numpy()
         self.slots = torch.zeros(2 * rows, dtype=torch.int64, device=device)
         self.ratios = torch.zeros(self.buffers * rows, dtype=torch.float32, device=device)
-        self.read_host = torch.zeros(2 * rows, dtype=torch.float32, pin_memory=True)
+        # One readback per step: argmax and delta per lane, plus up to PROBES gaps per lane.
+        self.read_host = torch.zeros((2 + PROBES) * rows, dtype=torch.float32, pin_memory=True)
+        self.probe_host = torch.zeros(PROBES * rows, dtype=torch.int64, pin_memory=True)
+        self.probe_numpy = self.probe_host.numpy()
+        self.probe = torch.zeros(PROBES * rows, dtype=torch.int64, device=device)
         self.ready = torch.cuda.Event()
 
     def launch(self, cur: Sequence[int], prev: Sequence[int]) -> torch.Tensor:
@@ -420,12 +491,22 @@ class EngineCells:
         self.free_states = list(range(self.rows))
         self.pending: list[Lane] = []
         # Every loop needs a readout when a lane can halt there or a prune rule reads it.
-        self.need_delta = (cfg.epsilon > 0 and cfg.random_halt == 0) or cfg.prune in ("delta", "delta_readout")
+        self.need_delta = (
+            (cfg.epsilon > 0 and cfg.random_halt == 0)
+            or cfg.prune in ("delta", "delta_readout", "gap_settled") or cfg.trace
+        )
         # The random control draws one number per token position, seeded by the prompt,
         # so its halt depths do not depend on how lanes happen to be scheduled.
         self.random_seed = zlib.crc32(repr(list(request.prompt_ids)).encode())
         # A re-draft reads the parent's current token, so it needs every loop's readout too.
-        self.post_all = cfg.epsilon > 0 or cfg.prune in ("readout", "delta_readout") or cfg.redraft
+        self.post_all = cfg.epsilon > 0 or cfg.prune in ("readout", "delta_readout") or cfg.redraft or cfg.trace
+        # Tokens whose logit is read next to the argmax: the child's token for a gap rule,
+        # every earlier loop's argmax for the trace.
+        self.probe_width = (cfg.depth - 1) if cfg.trace else (1 if cfg.prune in GAP_RULES else 0)
+        if self.probe_width > PROBES:
+            raise ValueError("the trace supports at most PROBES + 1 loops")
+        self.logit_dtype: str | None = None
+        self.gap_check_failures = 0
         self.kit = _delta_kit(runner, self.rows)
         self.aliases = 0
         self.max_check_error = 0.0
@@ -436,6 +517,12 @@ class EngineCells:
         else:
             lane.branch, lane.parent_branch = self.next_branch, lane.parent.branch
             self.next_branch += 1
+
+    def probes(self, lane: Lane) -> list[int]:
+        """Token IDs whose logit gap to the argmax this lane reports for its next loop."""
+        if self.cfg.trace:
+            return list(lane.readouts)
+        return [lane.child.token] if lane.child is not None else []
 
     def _alias(self, lane: Lane, stage: int) -> None:
         """Make loop `stage`'s timeline hold this token's halt-loop K/V (mapping write only)."""
@@ -518,7 +605,21 @@ class EngineCells:
                 [parent_ids[row] for row in post_rows],
                 state_slots=states,
             ).next_token_logits
-            parts.append(torch.argmax(logits, dim=-1).to(torch.float32))
+            choice = torch.argmax(logits, dim=-1)
+            parts.append(choice.to(torch.float32))
+            width = self.probe_width
+            if width:
+                kit = self.kit
+                probed = [self.probes(lanes[row]) for row in post_rows]
+                kit.probe_numpy[:len(post_rows) * width] = 0
+                for index, ids in enumerate(probed):
+                    kit.probe_numpy[index * width:index * width + len(ids)] = ids
+                kit.probe.copy_(kit.probe_host, non_blocking=True)
+                # The same argmax as every other arm, so a tie reads as a gap of exactly 0.
+                top = logits.gather(1, choice.unsqueeze(1)).to(torch.float32)
+                picked = logits.gather(1, kit.probe[:len(post_rows) * width].view(len(post_rows), width))
+                parts.append((top - picked.to(torch.float32)).reshape(-1))
+                self.logit_dtype = str(logits.dtype)
         use_delta = self.need_delta and any(stage > 0 for stage in stages)
         if use_delta:
             cur = [lane.kv[-1] for lane in lanes]
@@ -531,6 +632,7 @@ class EngineCells:
 
         readouts = [-1] * n
         deltas = [float("nan")] * n
+        gaps: list[tuple[float, ...]] = [()] * n
         if parts:
             packed = torch.cat(parts)
             count = packed.shape[0]
@@ -539,17 +641,28 @@ class EngineCells:
             kit.ready.record()
             kit.ready.synchronize()
             values = kit.read_host[:count].tolist()
+            posted = len(post_rows)
             for row, value in zip(post_rows, values):
                 readouts[row] = int(value)
+            width = self.probe_width if posted else 0
+            for index, row in enumerate(post_rows if width else ()):
+                start = posted + index * width
+                ids = probed[index]
+                gaps[row] = tuple(values[start:start + len(ids)])
+                if self.check:
+                    # The argmax's own gap is exactly 0, and no token beats the argmax.
+                    for token, gap in zip(ids, gaps[row]):
+                        if gap < 0 or (token == readouts[row] and gap != 0):
+                            self.gap_check_failures += 1
             if use_delta:
-                deltas = values[len(post_rows):]
+                deltas = values[posted * (1 + width):]
         if self.cfg.random_halt > 0:
             deltas = [
                 0.0 if stage == 2 and random.Random(self.random_seed * 1000003 + lane.ordinal).random()
                 < self.cfg.random_halt else float("inf")
                 for lane, stage in zip(lanes, stages)
             ]
-        return list(zip(readouts, deltas))
+        return list(zip(readouts, deltas, gaps))
 
     def halt(self, lane: Lane) -> None:
         heapq.heappush(self.free_states, lane.state)
@@ -626,6 +739,9 @@ def generate_deltaexit(
         stats["aliases"] = cells.aliases
         if check:
             stats["max_delta_check_error"] = cells.max_check_error
+            stats["gap_check_failures"] = cells.gap_check_failures
+        if cells.logit_dtype is not None:
+            stats["logit_dtype"] = cells.logit_dtype
         if not keep_lanes:
             stats.pop("lanes")
     torch.cuda.synchronize(runner.device)
