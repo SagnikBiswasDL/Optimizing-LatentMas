@@ -1,0 +1,71 @@
+\documentclass{beamer}
+\usetheme{Madrid}
+\usepackage{graphicx}
+\graphicspath{{figs/}}
+
+\title[Draft pruning for looped transformers]{Draft Pruning for Looped Transformers}
+\subtitle{Drop a wrong next-token guess when the logits say so}
+\author{Sagnik Biswas}
+\date{December 10, 2026}
+
+\begin{document}
+
+\begin{frame}
+    \titlepage
+    \vspace{-0.8cm}
+    \begin{center}\small Ouro-1.4B $\cdot$ LoopSpec serving engine $\cdot$ one RTX PRO 6000\end{center}
+\end{frame}
+
+% ---------------------------------------------------------------
+\begin{frame}{The rule we tested}
+    \begin{itemize}
+        \item LoopSpec guesses the next token after loop 1 and starts computing it while the current token finishes its 4 loops. About \textbf{90\% of guesses are right}.
+        \item \textbf{Pruning:} if a later loop prefers a different token, drop the guess and re-guess from the new top token.
+        \item \textbf{When to switch} (logit gap, from LoopCache): only if the new top token leads the old guess by enough.
+    \end{itemize}
+    \vspace{0.1cm}
+    \begin{block}{Two versions}
+        \textbf{Gap only:} switch when $\Delta z \geq \tau_0$, with $\tau_0 = 0.125$. \\[0.15cm]
+        \textbf{Gap + settled:} switch when $\Delta z \geq \tau_0\,(1 + \alpha\,\Delta_{\mathrm{KV}})$. A token whose KV cache is still changing must clear a higher bar. $\alpha = 2$, set on separate calibration questions.
+    \end{block}
+\end{frame}
+
+% ---------------------------------------------------------------
+\begin{frame}{Result: pruning and early exit add up to 14\%}
+    \begin{center}
+        \includegraphics[width=0.95\linewidth]{gap_results.png}
+    \end{center}
+    \vspace{-0.3cm}
+    \begin{itemize}
+        \item Gap pruning alone: \textbf{10\% faster} than LoopSpec. With early exit: \textbf{14\% faster}.
+        \item Accuracy is unchanged: every arm is within 3 questions of 200.
+        \item The pruned guesses were wrong \textbf{89 to 93\%} of the time (the old KV-change rule: 1\%).
+    \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------
+\begin{frame}{The KV gate: fewer bad switches, same speed}
+    \begin{center}
+        \includegraphics[width=0.95\linewidth]{gap_gate.png}
+    \end{center}
+    \vspace{-0.3cm}
+    \begin{itemize}
+        \item A \textbf{harmful switch} drops a guess that a later loop returns to.
+        \item The gate removes about 30\% of them. Speed stays the same.
+    \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------
+\begin{frame}{Why, and what stands}
+    \begin{center}
+        \includegraphics[width=0.9\linewidth]{gap_signal.png}
+    \end{center}
+    \vspace{-0.3cm}
+    \begin{itemize}
+        \item The \textbf{logit gap} tells good switches from bad ones. The \textbf{KV change} does not.
+        \item Pruning has a low ceiling here: with 90\% of guesses already right, there is little left to save.
+        \item \textbf{Stands:} gap pruning + early exit, 1.14$\times$ over LoopSpec at the same accuracy, no training. Same as plain top-1 pruning: the 0.125 threshold blocks only 5\% of switches.
+    \end{itemize}
+\end{frame}
+
+\end{document}
